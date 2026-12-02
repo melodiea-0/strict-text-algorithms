@@ -5,113 +5,204 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"regexp"
 	"runtime"
-	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
-var re = regexp.MustCompile(`\p{L}+(?:['’\-]\p{L}+)*`)
+const chunkSize = 256 * 1024
 
-const BUFSIZE = 1024 * 256
+func isRussianLetter(r rune) bool {
+	return (r >= 'А' && r <= 'я') || r == 'Ё' || r == 'ё'
+}
 
-func textSlicer(f *os.File, byteText chan<- []byte, bufSize int) error {
-	defer close(byteText)
-	var pref []byte
+func isDigit(r rune) bool {
+	return r >= '0' && r <= '9'
+}
+
+// isHyphen: U+002D, U+2010, U+2011.
+func isHyphen(r rune) bool {
+	return r == '-' || r == '‐' || r == '‑'
+}
+
+// isApostrophe: U+0027, U+0060, U+2019, U+2018, U+02BC, U+00B4.
+func isApostrophe(r rune) bool {
+	switch r {
+	case '\'', '`', '’', '‘', 'ʼ', '´':
+		return true
+	}
+	return false
+}
+
+// isCombiningMark: ударение, краткая, диерезис.
+func isCombiningMark(r rune) bool {
+	return r == '\u0301' || r == '\u0306' || r == '\u0308'
+}
+
+// isEdgeSymbol — дефисы и апострофы, которые срезаются по краям слова.
+func isEdgeSymbol(r rune) bool {
+	return isHyphen(r) || isApostrophe(r)
+}
+
+// extractRussianWords возвращает слова из text, разделённые одним пробелом.
+// Слово — непрерывная последовательность русских букв, цифр, дефисов,
+// апострофов и комбинирующих знаков, содержащая хотя бы одну русскую букву.
+// Всё остальное служит разделителем. Дефисы и апострофы по краям слова
+// срезаются, пробелов в начале и в конце результата нет.
+func extractRussianWords(text []byte) []byte {
+	out := make([]byte, 0, len(text))
+
+	wordStart := 0       // позиция в out, где начинается текущее слово
+	hasLetter := false   // есть ли в слове русская буква
+	afterLetter := false // предыдущий символ — русская буква
+
+	flushWord := func() {
+		if hasLetter {
+			word := bytes.TrimFunc(out[wordStart:], isEdgeSymbol)
+			out = append(out[:wordStart], word...)
+			out = append(out, ' ')
+		} else {
+			out = out[:wordStart]
+		}
+		wordStart = len(out)
+		hasLetter = false
+		afterLetter = false
+	}
+
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRune(text[i:])
+		if r == utf8.RuneError && size <= 1 {
+			flushWord()
+			i++
+			continue
+		}
+
+		switch {
+		case isRussianLetter(r):
+			out = append(out, text[i:i+size]...)
+			hasLetter = true
+			afterLetter = true
+		case isCombiningMark(r):
+			if afterLetter {
+				out = append(out, text[i:i+size]...)
+			}
+		case isDigit(r), isHyphen(r), isApostrophe(r):
+			out = append(out, text[i:i+size]...)
+			afterLetter = false
+		default:
+			flushWord()
+		}
+		i += size
+	}
+	flushWord()
+
+	if n := len(out); n > 0 {
+		out = out[:n-1] // завершающий пробел
+	}
+	return out
+}
+
+// readChunks читает r кусками и отправляет их в chunks. Каждый кусок
+// заканчивается на границе пробельного символа, поэтому слова не рвутся.
+// По завершении закрывает chunks.
+func readChunks(r io.Reader, chunks chan<- []byte, bufSize int) error {
+	defer close(chunks)
+
+	buf := make([]byte, bufSize)
+	var tail []byte // недочитанный конец предыдущего чтения
+
 	for {
-		buf := make([]byte, bufSize)
-		n, err := f.Read(buf)
+		n, err := r.Read(buf)
 		if err != nil && err != io.EOF {
 			return err
 		}
-		j := bytes.LastIndexAny(buf[:n], " \n\r\t")
-		if j != -1 {
-			result := make([]byte, 0, len(pref)+j)
-			result = append(result, pref...)
-			result = append(result, buf[:j]...)
-			pref = bytes.Clone(buf[j:n])
-			byteText <- result
+
+		if cut := bytes.LastIndexAny(buf[:n], " \n\r\t"); cut != -1 {
+			chunk := make([]byte, 0, len(tail)+cut)
+			chunk = append(chunk, tail...)
+			chunk = append(chunk, buf[:cut]...)
+			tail = append(tail[:0], buf[cut:n]...)
+			chunks <- chunk
 		} else {
-			pref = append(pref, buf[:n]...)
+			tail = append(tail, buf[:n]...)
 		}
+
 		if err == io.EOF {
-			if len(pref) > 0 {
-				byteText <- pref
+			if len(tail) > 0 {
+				chunks <- tail
 			}
-			break
+			return nil
 		}
 	}
-	return nil
 }
 
-func sumMaps(maps <-chan map[string]int, result chan map[string]int) {
-	summary := make(map[string]int)
-	for tmp := range maps {
-		for key, value := range tmp {
-			summary[key] += value
+// countChunks считает слова во всех кусках из chunks.
+func countChunks(chunks <-chan []byte) map[string]int {
+	counts := make(map[string]int)
+	for chunk := range chunks {
+		text := bytes.ToLower(extractRussianWords(chunk))
+		for _, word := range bytes.Fields(text) {
+			counts[string(word)]++
 		}
 	}
-	result <- summary
+	return counts
 }
 
-func parseString(byteText <-chan []byte, maps chan<- map[string]int) {
-	words := make(map[string]int)
-	for byteLine := range byteText {
-		line := string(byteLine)
-		indexes := re.FindAllStringIndex(line, -1)
-		for _, borders := range indexes {
-			key := strings.ToLower(line[borders[0]:borders[1]])
-			_, ok := words[key]
-			if !ok {
-				key = strings.Clone(key)
-			}
-			words[key] += 1
-		}
-	}
-	maps <- words
-}
+// CountWords возвращает частоты русских слов (в нижнем регистре) из r.
+func CountWords(r io.Reader) (map[string]int, error) {
+	workers := runtime.NumCPU()
 
-func readFile(fileName string) (map[string]int, error) {
-	f, err := os.Open(fileName)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
+	chunks := make(chan []byte, workers)
+	partials := make(chan map[string]int)
+	readErr := make(chan error, 1)
 
-	cntWorkers := runtime.NumCPU()
+	go func() { readErr <- readChunks(r, chunks, chunkSize) }()
 
-	byteText := make(chan []byte, cntWorkers)
-	maps := make(chan map[string]int)
-	result := make(chan map[string]int)
-
-	go textSlicer(f, byteText, BUFSIZE)
-	go sumMaps(maps, result)
-
-	var waitGroup sync.WaitGroup
-	for range cntWorkers {
-		waitGroup.Add(1)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
 		go func() {
-			defer waitGroup.Done()
-			parseString(byteText, maps)
+			defer wg.Done()
+			partials <- countChunks(chunks)
 		}()
 	}
-	waitGroup.Wait()
-	close(maps)
-	words := <-result
-	return words, nil
+	go func() {
+		wg.Wait()
+		close(partials)
+	}()
+
+	total := make(map[string]int)
+	for partial := range partials {
+		for word, n := range partial {
+			total[word] += n
+		}
+	}
+
+	if err := <-readErr; err != nil {
+		return nil, err
+	}
+	return total, nil
 }
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Println("need more argument")
+		fmt.Println("usage: wordcount <file>")
 		return
 	}
-	words, err := readFile(os.Args[1])
+
+	f, err := os.Open(os.Args[1])
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
-	for key, value := range words {
-		fmt.Println(key, value)
+	defer f.Close()
+
+	counts, err := CountWords(f)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	for word, n := range counts {
+		fmt.Println(word, n)
 	}
 }
